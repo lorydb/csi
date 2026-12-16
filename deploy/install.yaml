@@ -23,13 +23,27 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["persistentvolumes", "persistentvolumeclaims", "nodes", "pods"]
-    verbs: ["get", "list", "watch", "update", "patch"]
+    verbs: ["get", "list", "watch", "update", "patch", "create"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "csinodes", "volumeattachments"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.lorydb.io"]
     resources: ["localvolumes", "localpools"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # expander（自研，替代 csi-resizer sidecar）：PV/PVC 扩容同步
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims/status"]
+    verbs: ["patch", "update"]
+  # provisioner 打 Provisioning/ProvisioningFailed 事件（core RBAC 默认不带）
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -56,6 +70,17 @@ rules:
   - apiGroups: ["storage.lorydb.io"]
     resources: ["localvolumes", "localpools"]
     verbs: ["get", "list", "watch", "update", "patch", "create"]
+  # status 子资源启用后，状态写全部走 /status 端点
+  - apiGroups: ["storage.lorydb.io"]
+    resources: ["localvolumes/status", "localpools/status"]
+    verbs: ["get", "update", "patch"]
+  # io limits 活体应用：找本节点上挂载某卷的 Pod
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -100,8 +125,8 @@ spec:
             - name: socket-dir
               mountPath: /var/lib/csi/sockets/pluginproxy/
         - name: lorydb-csi-controller
-          image: lorydb/csi-controller:latest
-          imagePullPolicy: IfNotPresent
+          image: 172.18.0.1:5000/lorydb/csi-controller:dev2
+          imagePullPolicy: Always
           env:
             - name: NODE_NAME
               valueFrom:
@@ -143,8 +168,8 @@ spec:
             - name: registration-dir
               mountPath: /registration
         - name: lorydb-csi-node
-          image: lorydb/csi-node:latest
-          imagePullPolicy: IfNotPresent
+          image: 172.18.0.1:5000/lorydb/csi-node:dev2
+          imagePullPolicy: Always
           securityContext:
             privileged: true
           env:
@@ -162,6 +187,12 @@ spec:
               mountPath: /dev
             - name: sys-dir
               mountPath: /sys
+            # 池目录必须挂进 agent：VolumeReconciler 在 vol.Status.Path 下建卷目录、
+            # NodePublishVolume 以它为 bind 源。缺失时目录会静默落在 agent 容器自身
+            # overlay 里，bind 源随之指向容器内路径（mount 输出显示 overlay 类型），
+            # 数据不落地——2026-11-17 B 集群首装即踩中。
+            - name: pool-dir
+              mountPath: /var/lib/lorydb-verify
       volumes:
         - name: plugin-dir
           hostPath:
@@ -183,6 +214,22 @@ spec:
           hostPath:
             path: /sys
             type: Directory
+        - name: pool-dir
+          hostPath:
+            path: /var/lib/lorydb-verify
+            type: DirectoryOrCreate
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: com.lorydb.csi.local
+spec:
+  # 本地目录卷无 attach 语义（bind mount 由节点端直接完成）。没有这个对象时
+  # apiserver 默认 attachRequired=true，attachdetach-controller 等一个不存在的
+  # external-attacher 直到超时——2026-11-17 B 集群首装即踩中
+  #（FailedAttachVolume: timed out waiting for external-attacher）。
+  attachRequired: false
+  volumeLifecycleModes: [Persistent]
 ---
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -191,6 +238,11 @@ metadata:
 provisioner: com.lorydb.csi.local
 volumeBindingMode: WaitForFirstConsumer
 reclaimPolicy: Delete
+# 目录型卷的扩容是记账式（无 fs resize/配额强制），但仍开放 expansion 语义：
+# PVC request 调大 → 自研 expander 轮询 → ControllerExpandVolume 校验（拒绝缩容）
+# → patch PV spec.capacity + PVC status.capacity。allowVolumeExpansion=false 的话
+# apiserver 直接拦住 PVC patch，测试链路走不通。
+allowVolumeExpansion: true
 parameters:
   diskType: "ssd"
   # Example IO Limits

@@ -5,7 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/lorydb/csi/pkg/apis/storage/v1alpha1"
 	"github.com/lorydb/csi/pkg/csi"
 	"github.com/lorydb/csi/pkg/node"
@@ -39,6 +42,11 @@ func main() {
 	}
 
 	fmt.Printf("Starting CSI Node Agent. NodeID: %s\n", nodeID)
+
+	// controller-runtime 的 reconcile 错误只走它自己的 logger；不设的话错误
+	// 全部静默（"log.SetLogger never called" 只是栈打印，不是日志输出）。
+	// 写到 stderr，带时间戳，够定位即可。
+	ctrl.SetLogger(newStdLogger())
 
 	cfg := ctrl.GetConfigOrDie()
 
@@ -107,4 +115,12 @@ type runnableDiscovery struct {
 func (r *runnableDiscovery) Start(ctx context.Context) error {
 	r.loop.Start(ctx)
 	return nil
+}
+
+// newStdLogger 返回一个最小 stderr logger（controller-runtime 的 logr 接口）。
+// 不复用 discovery/reconcile 里的 fmt.Printf 风格，只为接住 reconcile 错误。
+func newStdLogger() logr.Logger {
+	return funcr.New(func(prefix, args string) {
+		fmt.Fprintf(os.Stderr, "[reconcile] %s %s\n", time.Now().Format("15:04:05"), args)
+	}, funcr.Options{})
 }

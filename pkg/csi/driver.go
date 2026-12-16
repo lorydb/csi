@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 
@@ -45,6 +46,17 @@ func (d *Driver) Run() error {
 	scheme, addr, err := parseEndpoint(d.endpoint)
 	if err != nil {
 		return err
+	}
+
+	if scheme == "unix" {
+		// 清理残留 socket：Pod 被杀（如 --wait=false 删除、节点断电）时
+		// unix socket 文件留在 hostPath 上，重启即 "address already in use"。
+		// kubelet 本身也有此问题（cleanupOrphanedPod），标准 CSI 驱动的通行
+		// 做法就是 bind 前无条件 unlink——socket 是进程私有产物，不存在
+		// "误删别人 socket" 的窗口（本目录仅本 driver 使用）。
+		if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove stale socket %s: %w", addr, err)
+		}
 	}
 
 	listener, err := net.Listen(scheme, addr)

@@ -78,7 +78,23 @@ func (d *DiscoveryLoop) runDiscovery(ctx context.Context) {
 			d.Create(ctx, poolCR)
 		}
 	} else {
-		existing.Status = poolCR.Status
+		// 合并而非整体覆盖：kind 等环境下真盘扫描常全部失败（Resource busy），
+		// 覆盖会把手工登记的池（verify-ssd0）清空，导致 LocalVolume 的 poolName
+		// 解析落空、限流静默失效——2026-11-17 启用 status 子资源后首踩。
+		// 语义：按 Name upsert 本次发现的盘；已存在但本次没发现的池原样保留
+		// （磁盘拔除的清理由更高层负责，宁留勿清）。
+		merged := make([]v1alpha1.PoolStatus, 0, len(existing.Status.Pools))
+		discovered := map[string]bool{}
+		for _, p := range pools {
+			discovered[p.Name] = true
+		}
+		for _, p := range existing.Status.Pools {
+			if !discovered[p.Name] {
+				merged = append(merged, p)
+			}
+		}
+		merged = append(merged, pools...)
+		existing.Status.Pools = merged
 		d.Status().Update(ctx, existing)
 	}
 }

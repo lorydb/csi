@@ -138,10 +138,62 @@ func (d *Driver) ControllerGetCapabilities(ctx context.Context, req *csi.Control
 					},
 				},
 			},
+			{
+				Type: &csi.ControllerServiceCapability_Rpc{
+					Rpc: &csi.ControllerServiceCapability_RPC{
+						Type: csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
+					},
+				},
+			},
 		},
 	}, nil
 }
 
+// ControllerExpandVolume 目录型卷的扩容 = 记账扩容。
+//
+// 诚实声明（2026-11-17 实现）：本 CSI 的卷是宿主机目录（bind mount），
+// 扩容只更新 LocalVolume.Spec.CapacityBytes（供给/记账口径），**不做**
+// fs 级 resize（没有独立文件系统）也**不强制**目录用量上限（宿主机
+// ext4 无项目配额）。NodeExpansionRequired=false：Pod 侧无需任何操作。
+// 真正的容量强制依赖 §5 的配额能力（xfs project quota），ext4 kind
+// 节点不可用，如实不装。
 func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
-	return &csi.ControllerExpandVolumeResponse{}, nil
+	volID := req.GetVolumeId()
+	if volID == "" {
+		return nil, status.Error(codes.InvalidArgument, "Volume ID missing")
+	}
+	newSize := req.GetCapacityRange().GetRequiredBytes()
+	if newSize <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "CapacityRange.RequiredBytes must be > 0")
+	}
+
+	cli, err := d.getClient()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to get k8s client: %v", err)
+	}
+
+	vol := &v1alpha1.LocalVolume{}
+	if err := cli.Get(ctx, client.ObjectKey{Name: volID, Namespace: "lorydb-system"}, vol); err != nil {
+		return nil, status.Errorf(codes.NotFound, "LocalVolume %s: %v", volID, err)
+	}
+
+	cur := vol.Spec.CapacityBytes
+	if newSize < cur {
+		return nil, status.Errorf(codes.InvalidArgument, "cannot shrink volume %s: current=%d requested=%d (目录型卷不支持缩容)", volID, cur, newSize)
+	}
+	if newSize == cur {
+		// 幂等：重复扩容同尺寸直接成功。
+		return &csi.ControllerExpandVolumeResponse{CapacityBytes: cur, NodeExpansionRequired: false}, nil
+	}
+
+	patch := client.MergeFrom(vol.DeepCopy())
+	vol.Spec.CapacityBytes = newSize
+	if err := cli.Patch(ctx, vol, patch); err != nil {
+		return nil, status.Errorf(codes.Internal, "patch LocalVolume %s capacity: %v", volID, err)
+	}
+
+	return &csi.ControllerExpandVolumeResponse{
+		CapacityBytes:         newSize,
+		NodeExpansionRequired: false,
+	}, nil
 }
