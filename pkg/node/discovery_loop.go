@@ -14,6 +14,29 @@ import (
 type DiscoveryLoop struct {
 	client.Client
 	NodeID string
+
+	// lastLog keeps the last emitted message per key so a persistently failing
+	// device does not print the same line every tick.
+	lastLog map[string]string
+}
+
+func (d *DiscoveryLoop) logState(key, msg string) {
+	if d.lastLog == nil {
+		d.lastLog = map[string]string{}
+	}
+	prev, had := d.lastLog[key]
+	if msg == "" {
+		if had {
+			delete(d.lastLog, key)
+			fmt.Printf("Recovered: %s\n", key)
+		}
+		return
+	}
+	if had && prev == msg {
+		return
+	}
+	d.lastLog[key] = msg
+	fmt.Printf("%s\n", msg)
 }
 
 func (d *DiscoveryLoop) Start(ctx context.Context) {
@@ -35,17 +58,19 @@ func (d *DiscoveryLoop) Start(ctx context.Context) {
 func (d *DiscoveryLoop) runDiscovery(ctx context.Context) {
 	devices, err := discovery.DiscoverDevices()
 	if err != nil {
-		fmt.Printf("Discovery failed: %v\n", err)
+		d.logState("_discover", fmt.Sprintf("Discovery failed: %v", err))
 		return
 	}
+	d.logState("_discover", "")
 
 	pools := []v1alpha1.PoolStatus{}
 	for _, dev := range devices {
 		mountPath, err := discovery.EnsureDiskMounted(dev)
 		if err != nil {
-			fmt.Printf("Failed to mount %s: %v\n", dev.Path, err)
+			d.logState("dev:"+dev.Name, fmt.Sprintf("Failed to mount %s: %v", dev.Path, err))
 			continue
 		}
+		d.logState("dev:"+dev.Name, "")
 
 		pools = append(pools, v1alpha1.PoolStatus{
 			Name:       dev.Name,
