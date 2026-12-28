@@ -2,6 +2,7 @@ package csi
 
 import (
 	"context"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/lorydb/csi/pkg/apis/storage/v1alpha1"
@@ -63,8 +64,9 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 
 	vol := &v1alpha1.LocalVolume{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: "lorydb-system",
+			Name:       name,
+			Namespace:  "lorydb-system",
+			Finalizers: []string{localVolumeFinalizer},
 		},
 		Spec: v1alpha1.LocalVolumeSpec{
 			PoolName:      poolName,
@@ -102,22 +104,55 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	}, nil
 }
 
+// localVolumeFinalizer 保证 LocalVolume 只有在节点侧目录确实清理完
+// （node reconciler 移除 finalizer）后才从 API 消失。没有它时 controller
+// 删掉 CR、node 来不及清目录，PV 重建会复用同一目录路径残留旧数据。
+const localVolumeFinalizer = "storage.lorydb.io/node-cleanup"
+
 func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
 	volID := req.GetVolumeId()
 	cli, err := d.getClient()
 	if err != nil {
-		return nil, err
+		return nil, status.Errorf(codes.Internal, "failed to get k8s client: %v", err)
 	}
 
-	vol := &v1alpha1.LocalVolume{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      volID,
-			Namespace: "lorydb-system",
-		},
+	vol := &v1alpha1.LocalVolume{}
+	if err := cli.Get(ctx, client.ObjectKey{Name: volID, Namespace: "lorydb-system"}, vol); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			return nil, status.Errorf(codes.Internal, "failed to get LocalVolume %s: %v", volID, err)
+		}
+		return &csi.DeleteVolumeResponse{}, nil
 	}
-	cli.Delete(ctx, vol)
-
-	return &csi.DeleteVolumeResponse{}, nil
+	// 老对象（finalizer 引入前创建）补挂 finalizer，确保 node 侧清过目录。
+	hasFinalizer := false
+	for _, f := range vol.Finalizers {
+		if f == localVolumeFinalizer {
+			hasFinalizer = true
+			break
+		}
+	}
+	if !hasFinalizer {
+		vol.Finalizers = append(vol.Finalizers, localVolumeFinalizer)
+		if err := cli.Update(ctx, vol); err != nil && client.IgnoreNotFound(err) != nil {
+			return nil, status.Errorf(codes.Internal, "failed to add finalizer to LocalVolume %s: %v", volID, err)
+		}
+	}
+	if err := cli.Delete(ctx, vol); err != nil && client.IgnoreNotFound(err) != nil {
+		return nil, status.Errorf(codes.Internal, "failed to delete LocalVolume %s: %v", volID, err)
+	}
+	// 等对象真正消失（node 已清目录并摘 finalizer）。
+	check := &v1alpha1.LocalVolume{}
+	for i := 0; i < 60; i++ {
+		err := cli.Get(ctx, client.ObjectKey{Name: volID, Namespace: "lorydb-system"}, check)
+		if client.IgnoreNotFound(err) != nil {
+			return nil, status.Errorf(codes.Internal, "failed to verify deletion of LocalVolume %s: %v", volID, err)
+		}
+		if err != nil {
+			return &csi.DeleteVolumeResponse{}, nil
+		}
+		time.Sleep(time.Second)
+	}
+	return nil, status.Errorf(codes.Internal, "timed out waiting for LocalVolume %s cleanup", volID)
 }
 
 func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {

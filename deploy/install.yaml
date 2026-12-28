@@ -23,13 +23,16 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["persistentvolumes", "persistentvolumeclaims", "nodes", "pods"]
-    verbs: ["get", "list", "watch", "update", "patch", "create"]
+    verbs: ["get", "list", "watch", "update", "patch", "create", "delete"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "csinodes", "volumeattachments"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.lorydb.io"]
     resources: ["localvolumes", "localpools"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["storage.lorydb.io"]
+    resources: ["localvolumes/finalizers"]
+    verbs: ["update"]
   # expander（自研，替代 csi-resizer sidecar）：PV/PVC 扩容同步
   - apiGroups: [""]
     resources: ["persistentvolumes"]
@@ -70,6 +73,9 @@ rules:
   - apiGroups: ["storage.lorydb.io"]
     resources: ["localvolumes", "localpools"]
     verbs: ["get", "list", "watch", "update", "patch", "create"]
+  - apiGroups: ["storage.lorydb.io"]
+    resources: ["localvolumes/finalizers"]
+    verbs: ["update"]
   # status 子资源启用后，状态写全部走 /status 端点
   - apiGroups: ["storage.lorydb.io"]
     resources: ["localvolumes/status", "localpools/status"]
@@ -125,8 +131,8 @@ spec:
             - name: socket-dir
               mountPath: /var/lib/csi/sockets/pluginproxy/
         - name: lorydb-csi-controller
-          image: 172.18.0.1:5000/lorydb/csi-controller:dev2
-          imagePullPolicy: Always
+          image: 172.18.0.1:5000/lorydb/csi-controller:dev20261229
+          imagePullPolicy: IfNotPresent
           env:
             - name: NODE_NAME
               valueFrom:
@@ -168,8 +174,8 @@ spec:
             - name: registration-dir
               mountPath: /registration
         - name: lorydb-csi-node
-          image: 172.18.0.1:5000/lorydb/csi-node:dev2
-          imagePullPolicy: Always
+          image: 172.18.0.1:5000/lorydb/csi-node:dev20261229
+          imagePullPolicy: IfNotPresent
           securityContext:
             privileged: true
           env:

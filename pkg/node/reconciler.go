@@ -219,10 +219,29 @@ func (r *VolumeReconciler) applyIOLimitsIfRequested(ctx context.Context, vol *v1
 		applied, majorMinor, limits.ReadBPS, limits.WriteBPS, limits.ReadIOPS, limits.WriteIOPS), nil
 }
 
+// localVolumeFinalizer 与 controller 侧同名常量；node 清算目录后摘除，
+// 让 DeleteVolume 的"等真正删除"有意义。
+const localVolumeFinalizer = "storage.lorydb.io/node-cleanup"
+
 func (r *VolumeReconciler) handleDelete(ctx context.Context, vol *v1alpha1.LocalVolume) (ctrl.Result, error) {
 	if vol.Status.Path != "" {
 		if err := os.RemoveAll(vol.Status.Path); err != nil {
 			return ctrl.Result{}, err
+		}
+	}
+	has := false
+	out := vol.Finalizers[:0]
+	for _, f := range vol.Finalizers {
+		if f == localVolumeFinalizer {
+			has = true
+			continue
+		}
+		out = append(out, f)
+	}
+	if has {
+		vol.Finalizers = out
+		if err := r.Update(ctx, vol); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	}
 	return ctrl.Result{}, nil
