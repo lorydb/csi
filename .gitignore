@@ -1,0 +1,6 @@
+# Build outputs — never commit binaries into git
+/bin/
+
+# Local code-intelligence / graph indexes
+/.gitnexus/
+/graphify-out/
